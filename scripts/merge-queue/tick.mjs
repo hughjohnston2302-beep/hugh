@@ -73,8 +73,9 @@
 // amendFailedTick): a batch it loaded at the landing stage and did not land had its land status
 // withdrawn by the tick and goes back to "testing", and the withdrawals GitHub refused are stored.
 // With config.batch.adaptive the batch size is state.batchWindow (eligibility.currentBatchWindow):
-// halved when a root batch is red on its own PRs (onPrRed), one more when a root batch that
-// filled it lands or would land (growBatchWindow).
+// halved when a root batch is red on its own PRs (onPrRed), never below config.batch.windowFloor
+// (eligibility.batchWindowFloor), one more when a root batch that filled it lands or would land
+// (growBatchWindow).
 // LANES (config.lanes; eligibility.laneOf / selectLane): at a batch start an eligible PR whose
 // lane label an approver applied is composed ALONE ahead of the FIFO (inFlight.lane), a hotfix
 // first, then a base repair; a lane batch never waits and never moves the window, and a hotfix
@@ -84,7 +85,11 @@
 // base moves: state.repairInfraDrops, stoppedRepair): its candidate lands through the normal
 // path and, live, lifts the pause (`resumed`, "base repaired by #n"); one that fails like the
 // base is recorded in state.repairTried and never recomposed at that head (repairNotFixing).
-// Every other pause reason processes nothing, lanes included.
+// Every other pause reason processes nothing, lanes included. The hotfix lane has a cap
+// (config.lanes.maxConsecutive; left out: none): after that many hotfix batches in a row
+// (state.laneStreak; a FIFO batch that starts or an idle queue ends the run) the next hotfix is
+// held while a FIFO batch of the PRs in no lane can start, and goes after it
+// (startBeforeHeldHotfix). The cap neither holds nor promotes a base repair.
 // Network side effects before a state save are safe to repeat when the save loses the CAS race
 // (the next tick re-observes GitHub), except that an episode e-mail can be sent again:
 //   - candidate refs are unique per SHA (never force-pushed) and orphans are deleted by cleanup;
@@ -700,6 +705,12 @@ class Tick {
     this.git = null;
     /** Newest GitHub timestamp among the results of the in-flight attempt read this tick. */
     this.inFlightObservedMs = null;
+    /**
+     * Check run id → the names of the failed steps of its job, for every real job the tick
+     * listed (pushCheckRuns): what tells a job that failed on its own command from one that
+     * failed while it was being prepared (classify.deterministicFailures).
+     */
+    this.failedSteps = new Map();
     this.freezeCache = null;
     this.repoWeb = String(deps.remoteUrl ?? "").startsWith("http")
       ? String(deps.remoteUrl).replace(/\.git$/, "")
@@ -1395,7 +1406,9 @@ class Tick {
       for (const job of await this.gh.listWorkflowRunJobs(run.id)) {
         // A listed entry is no proof: GitHub lists a check run created through the Checks API
         // among the jobs of the run whose suite holds it. Only a real job of THIS run counts.
-        if (isRealWorkflowJob(job, run.id)) jobs.add(job.checkRunId);
+        if (!isRealWorkflowJob(job, run.id)) continue;
+        jobs.add(job.checkRunId);
+        this.failedSteps.set(job.checkRunId, job.failedSteps ?? []);
       }
     }
     const inSuites = runs.filter((run) => suites.has(run.checkSuiteId));
@@ -2852,18 +2865,27 @@ class Tick {
       baseCheck: this.baseVerdict(f.baseSha),
       aggregateChecks: this.config.aggregateChecks,
     });
-    const rerun = this.rerunApplies(f, verdict)
+    const deterministic = classifyModule.deterministicFailures({
+      failures,
+      signatures,
+      checks: this.config.deterministicChecks,
+      failedSteps: this.failedSteps,
+      annotations,
+    });
+    const rerun = this.rerunApplies(f, verdict, deterministic)
       ? await this.rerunFailed(f, failures, verdict)
-      : { wait: false };
+      : { wait: false, skipped: this.rerunSkipped(f, verdict, deterministic) };
     if (rerun.wait) return; // nothing classified yet: the candidate's runs have not concluded
     // A batch red again after its failed jobs were re-run is the same red batch: counted once.
     if (!f.rerun) this.s.counters.redBatches += 1;
+    const noRerun = rerun.refused ? `re-run refused (${rerun.refused})` : rerun.skipped;
     this.event("checks-red", {
       batchId: f.batchId,
       prs: prNumbers(f.prs),
       sha: f.candidateSha,
-      detail: rerun.refused ? `${names}; re-run refused (${rerun.refused})` : names,
+      detail: noRerun ? `${names}; ${noRerun}` : names,
     });
+    if (rerun.skipped) this.note(`${f.batchId}: ${rerun.skipped}`);
     this.note(`${f.batchId} red (${names}): ${verdict.kind}`);
     if (rerun.flaky) {
       this.event("flaky-rerun", rerun.flaky); // the verdict waits for the re-run (waitForRerun)
@@ -2878,10 +2900,14 @@ class Tick {
    * retry or a segment of a hang bisection), only when the verdict would blame a PR or test the
    * base (`pr-red`, `needs-base-check`), once per candidate (no `rerun` record for its ref), and
    * only with config.flakyReruns. An `infra` verdict keeps the infra path (a job that hit its
-   * time limit included); `base-red` blames nobody.
+   * time limit included); `base-red` blames nobody. Never when one of its failures is
+   * `deterministic` (classify.deterministicFailures, config.deterministicChecks: a listed check
+   * that failed in a step of its own): that failure alone makes the candidate red and a re-run
+   * cannot change it, so the candidate is classified at once, without waiting for its other jobs.
    */
-  rerunApplies(f, verdict) {
+  rerunApplies(f, verdict, deterministic = []) {
     return (
+      deterministic.length === 0 &&
       this.config.flakyReruns > 0 &&
       f.kind === "batch" &&
       f.attempts === 0 &&
@@ -2889,6 +2915,16 @@ class Tick {
       f.rerun?.ref !== f.candidateRef &&
       (verdict.kind === "pr-red" || verdict.kind === "needs-base-check")
     );
+  }
+
+  /**
+   * Why red candidate `f` is classified without the re-run that was due (rerunApplies but for
+   * its `deterministic` failures): the text of the log line and of the `checks-red` detail.
+   * Undefined when no re-run was due anyway, or when no failure is deterministic.
+   */
+  rerunSkipped(f, verdict, deterministic) {
+    if (!deterministic.length || !this.rerunApplies(f, verdict)) return undefined;
+    return `re-run skipped: deterministic failure in ${jobList(deterministic)}`;
   }
 
   /**
@@ -3542,7 +3578,7 @@ class Tick {
     }
     // A root batch confirmed red by its own PRs (a base-red verdict, an infra failure and a
     // flaky job that passed its re-run never reach here; bisection segments returned above): the
-    // next root batches are smaller, down to batch.minSize. A suspected hang (a job that timed
+    // next root batches are smaller, down to batch.windowFloor. A suspected hang (a job that timed
     // out, not a failing test) and an unconfirmed verdict (a base check that timed out, for the
     // parked batch it settles and for any later batch on that base) leave the window as it is.
     // A lane batch (always one PR) never moves the window either.
@@ -3647,9 +3683,10 @@ class Tick {
   /**
    * Compose `prs` (or the head segment of `bisect`) on the current base and push it. `onto` (shadow
    * bisection only) = the would-land commit to compose on instead of the base tip, so the shadow
-   * run tests the same combination the live queue would.
+   * run tests the same combination the live queue would. `held` (a FIFO batch started ahead of a
+   * held hotfix, startBeforeHeldHotfix) is named on the batch-started event.
    */
-  async composeAndPush(prs, bisect, { onto = null, lane = null } = {}) {
+  async composeAndPush(prs, bisect, { onto = null, lane = null, held = null } = {}) {
     this.s.counters.batchSeq += 1;
     const batchId = batchIdFor(this.s.counters.batchSeq);
     const git = this.gitRepo();
@@ -3764,6 +3801,7 @@ class Tick {
         `${bisect ? `bisect of ${bisect.rootBatchId}: ` : ""}` +
         `${included.length} PR(s) on ${head12(result.baseSha ?? baseSha)}${stackNote}` +
         windowNote +
+        (held ? `; ${held}` : "") +
         (stacked.length ? `; stacked ${formatPrs(stacked)} (no merge commit of their own)` : "") +
         (excluded.length ? `; excluded ${excluded.join(", ")}` : ""),
       labeledAt: approvalTimes(included),
@@ -4142,13 +4180,15 @@ class Tick {
 
   /**
    * Move the adaptive window (config.batch.adaptive only; without it nothing is stored) to
-   * `next(window)`, clamped to [minSize, maxSize], and store it in state.batchWindow.
+   * `next(window)`, clamped to [windowFloor, maxSize] (eligibility.batchWindowFloor), and store
+   * it in state.batchWindow.
    */
   moveBatchWindow(next, why) {
     if (!this.config.batch?.adaptive) return;
-    const { minSize, maxSize } = this.config.batch;
+    const { maxSize } = this.config.batch;
+    const floor = eligibilityModule.batchWindowFloor(this.config);
     const before = this.batchWindow();
-    const after = Math.min(maxSize, Math.max(minSize ?? 1, next(before)));
+    const after = Math.min(maxSize, Math.max(floor, next(before)));
     this.s.batchWindow = after;
     if (after !== before) this.note(`batch window ${before} → ${after} (${why})`);
   }
@@ -4168,7 +4208,9 @@ class Tick {
    * Start the next batch: a lane batch of one first (eligibility.selectLane: a hotfix, else a
    * base repair), else the FIFO (selectBatch), which never takes a base-repair PR (its PR gates
    * are not checked: it is only ever composed alone). `repairOnly` (a base-red pause): a
-   * base-repair batch or nothing.
+   * base-repair batch or nothing. A hotfix batch past the lane's cap lets a FIFO batch start
+   * first (startBeforeHeldHotfix); every root batch composed here is counted (countLaneStreak),
+   * and an idle queue (no eligible PR to compose) ends the run of hotfix batches.
    */
   async startBatch(queue, { repairOnly = false } = {}) {
     const candidates = queue.candidates.filter(
@@ -4178,10 +4220,18 @@ class Tick {
     const lane = candidates.length
       ? this.m.eligibility.selectLane(candidates, ctx, { repairOnly })
       : null;
-    if (lane) return this.composeAndPush(lane.batch, null, { lane: lane.lane });
+    if (lane) {
+      if (await this.startBeforeHeldHotfix(lane, candidates, ctx)) return true;
+      const started = await this.composeAndPush(lane.batch, null, { lane: lane.lane });
+      if (started) this.countLaneStreak(lane.lane);
+      return started;
+    }
     if (repairOnly) return this.note(`paused (${this.s.paused.reason}): nothing composed`);
     const fifo = candidates.filter((c) => this.m.eligibility.laneOf(c.pr, ctx) !== "base-repair");
-    if (!fifo.length) return this.note("queue idle: no eligible PR");
+    if (!fifo.length) {
+      delete this.s.laneStreak; // "in a row" means without the queue going idle in between
+      return this.note("queue idle: no eligible PR");
+    }
     const selection = this.m.eligibility.selectBatch(fifo, {
       ...ctx,
       batchSize: this.batchWindow(),
@@ -4189,7 +4239,53 @@ class Tick {
     if (!selection.batch?.length) {
       return this.note(`waiting: ${selection.reason || "batch selection returned nothing"}`);
     }
-    await this.composeAndPush(selection.batch, null);
+    if (await this.composeAndPush(selection.batch, null)) this.countLaneStreak(null);
+  }
+
+  /**
+   * startBatch composed a root batch of lane `lane` (null: a FIFO batch): keep state.laneStreak,
+   * the hotfix batches started in a row since the last FIFO root batch or idle queue. A hotfix
+   * batch adds one, a FIFO batch starts the count over as soon as it starts, whatever its verdict
+   * (the field is removed: absent = 0), a base-repair batch leaves it. Without
+   * config.lanes.maxConsecutive nothing is counted and a stored count goes.
+   */
+  countLaneStreak(lane) {
+    if (!this.config.lanes?.maxConsecutive || !lane) delete this.s.laneStreak;
+    else if (lane === "hotfix") this.s.laneStreak = (this.s.laneStreak ?? 0) + 1;
+  }
+
+  /**
+   * The cap of the hotfix lane (config.lanes.maxConsecutive; left out: no cap). Once that many
+   * hotfix batches started in a row (state.laneStreak), the hotfix batch `lane` is held when a
+   * FIFO batch of the PRs in no lane can start now and does start: that batch goes first (a held
+   * hotfix PR stays out of it: it is only ever composed alone) and starts the count over.
+   * Otherwise (no eligible PR outside the lanes, a FIFO that still waits, nothing composable) the
+   * hotfix is not held and the count goes on: the queue never idles with a hotfix waiting. The
+   * cap neither holds nor promotes the base-repair lane: a repair keeps its place after the
+   * hotfix, and under a base-red pause no hotfix is selected at all.
+   * @returns {Promise<boolean>} true when a FIFO batch started in the hotfix batch's place
+   */
+  async startBeforeHeldHotfix(lane, candidates, ctx) {
+    const max = this.config.lanes?.maxConsecutive;
+    const streak = this.s.laneStreak ?? 0;
+    if (lane.lane !== "hotfix" || !max || streak < max) return false;
+    const run = `${streak} lane batches in a row (lanes.maxConsecutive ${max})`;
+    const held = `hotfix lane held: ${run}`;
+    const fifo = candidates.filter((c) => !this.m.eligibility.laneOf(c.pr, ctx));
+    const selection = fifo.length
+      ? this.m.eligibility.selectBatch(fifo, { ...ctx, batchSize: this.batchWindow() })
+      : null;
+    if (!selection?.batch?.length) {
+      this.note(`hotfix lane not held: ${run}, no FIFO batch can start now`);
+      return false;
+    }
+    if (!(await this.composeAndPush(selection.batch, null, { held }))) {
+      this.note(`hotfix lane not held: ${run}, the FIFO batch could not start`);
+      return false;
+    }
+    this.countLaneStreak(null);
+    this.note(`${held}; FIFO batch first`);
+    return true;
   }
 
   // ─────────────────────────── housekeeping ───────────────────────────

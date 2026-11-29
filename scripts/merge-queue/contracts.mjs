@@ -374,10 +374,17 @@ const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
  *                                       existed; code before it carries it along and ignores it)
  * @property {number} [batchWindow]      config.batch.adaptive only: the size of the next root
  *                                       batch (eligibility.currentBatchWindow reads it, clamped to
- *                                       [minSize, maxSize]); absent until the window first moves
+ *                                       [windowFloor, maxSize]); absent until the window first moves
  *                                       (and in documents written before it existed): startSize.
  *                                       When present, validateState requires a positive integer
  *                                       (the clamp to the configured sizes happens on read)
+ * @property {number} [laneStreak]       config.lanes.maxConsecutive only: the hotfix lane batches
+ *                                       the tick started in a row since the last FIFO root batch
+ *                                       started or the queue was last idle (tick startBatch; a
+ *                                       retry, a recomposition and a bisection segment are not
+ *                                       counted). Absent = 0 (and in documents
+ *                                       written before it existed; older code carries it along
+ *                                       and ignores it). When present, a non-negative integer
  * @property {{kind: "parked"|"composition-mismatch", reason: string, count: number}} [batchDiscard]
  *                                     run of consecutive batch discards with the same result
  * @property {Record<string, {head: string, baseSha: string, reason: string, at: string, retried: boolean}>} [parked]
@@ -694,6 +701,7 @@ export function validateState(state) {
   ) {
     errors.push("batchWindow");
   }
+  if (state.laneStreak !== undefined && !isCount(state.laneStreak)) errors.push("laneStreak");
   if (state.batchDiscard !== undefined && !isBatchDiscard(state.batchDiscard)) {
     errors.push("batchDiscard");
   }
