@@ -46,14 +46,24 @@ const CONFIG_KEYS = [
 ];
 
 /** Keys that may be left out: each one has a default (applied by validateConfig). */
-const OPTIONAL_CONFIG_KEYS = ["flakyReruns", "prChecksRequired", "lanes", "voice", "parkedLabel"];
+const OPTIONAL_CONFIG_KEYS = [
+  "flakyReruns",
+  "deterministicChecks",
+  "prChecksRequired",
+  "lanes",
+  "voice",
+  "parkedLabel",
+];
 const DEFAULT_VOICE = "app";
 /** Keys of `lanes` (both required when `lanes` is present). */
 const LANE_KEYS = ["hotfixLabel", "baseRepairLabel"];
 /** Re-runs of a red candidate's failed jobs before it is classified (tick onRed): once. */
 const DEFAULT_FLAKY_RERUNS = 1;
-/** Keys of `batch`; `adaptive` and `startSize` are optional (defaults: false, maxSize). */
-const BATCH_KEYS = ["maxSize", "minSize", "maxWaitMinutes", "adaptive", "startSize"];
+/**
+ * Keys of `batch`; `adaptive`, `startSize` and `windowFloor` are optional (defaults: false,
+ * maxSize, minSize).
+ */
+const BATCH_KEYS = ["maxSize", "minSize", "maxWaitMinutes", "adaptive", "startSize", "windowFloor"];
 
 const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const nonEmptyString = (v) => typeof v === "string" && v.trim().length > 0;
@@ -199,11 +209,14 @@ function validateLanes(raw, errors) {
  * @property {string} bases                    RegExp source matched against the PR base
  * @property {string[]} blockLabels
  * @property {{maxSize: number, minSize: number, maxWaitMinutes: number, adaptive: boolean,
- *             startSize: number}} batch   adaptive (optional, default false): the batch size is
- *                                             a window (state.batchWindow) that starts at
- *                                             startSize (optional, default maxSize), halves after
- *                                             a red root batch and grows by one after a full one
- *                                             lands; without it every batch is up to maxSize
+ *             startSize: number, windowFloor: number}} batch   adaptive (optional, default
+ *                                             false): the batch size is a window
+ *                                             (state.batchWindow) that starts at startSize
+ *                                             (optional, default maxSize), halves after a red root
+ *                                             batch, never below windowFloor (optional, default
+ *                                             minSize; from minSize to startSize), and grows by
+ *                                             one after a full one lands; without it every batch
+ *                                             is up to maxSize
  * @property {{mode: "merge-ff"|"squash-api", actor: "app"|"owner", identity?: {name: string, email: string}, statusContext: string, signing: "none"|"ssh"}} landing
  *                                             actor "owner" lands with `identity` (a noreply address);
  *                                             statusContext is the commit status the queue publishes;
@@ -217,6 +230,11 @@ function validateLanes(raw, errors) {
  * @property {number} infraRetries             re-runs of the same candidate on infra failure
  * @property {0|1} flakyReruns                 optional, default 1: re-runs of a red candidate's
  *                                             failed jobs (same run) before it is classified
+ * @property {string[]} deterministicChecks    optional, default [], none of them a required or
+ *                                             aggregate check: checks whose `failure` a re-run
+ *                                             cannot change (lint, typecheck, ratchets, docs,
+ *                                             i18n): a red candidate with one is classified at
+ *                                             once, without waiting for its other jobs or a re-run
  * @property {boolean} preferGreenPrChecks
  * @property {string} prGreenCheck             PR-level check preferred when selecting a batch
  * @property {string[]} prChecksRequired       optional, default []: PR-level checks that must be
@@ -303,7 +321,25 @@ export function validateConfig(raw) {
               `batch.maxSize (${maxSize})`
           : "batch.startSize: expected an integer from batch.minSize to batch.maxSize"
       );
-    batch = { ...raw.batch, adaptive, startSize };
+    // Absent, windowFloor is minSize (the window may shrink to the smallest batch). It is
+    // compared with startSize only when that one is valid: an invalid startSize is reported
+    // once, by its own check.
+    const hasWindowFloor = Object.hasOwn(raw.batch, "windowFloor");
+    const windowFloor = hasWindowFloor ? raw.batch.windowFloor : minSize;
+    const startValid =
+      sizesValid && Number.isSafeInteger(startSize) && startSize >= minSize && startSize <= maxSize;
+    if (
+      hasWindowFloor &&
+      (!Number.isSafeInteger(windowFloor) ||
+        (startValid && (windowFloor < minSize || windowFloor > startSize)))
+    )
+      errors.push(
+        startValid
+          ? `batch.windowFloor: expected an integer from batch.minSize (${minSize}) to ` +
+              `batch.startSize (${startSize})`
+          : "batch.windowFloor: expected an integer from batch.minSize to batch.startSize"
+      );
+    batch = { ...raw.batch, adaptive, startSize, windowFloor };
   }
   const landing = validateLanding(raw.landing, errors);
   stringList(raw.requiredChecks, "requiredChecks", errors, { min: 1 });
@@ -327,6 +363,28 @@ export function validateConfig(raw) {
   const flakyReruns = Object.hasOwn(raw, "flakyReruns") ? raw.flakyReruns : DEFAULT_FLAKY_RERUNS;
   if (flakyReruns !== 0 && flakyReruns !== 1)
     errors.push("flakyReruns: expected 0 (off) or 1 (re-run a red candidate's failed jobs once)");
+  const deterministicChecks = Object.hasOwn(raw, "deterministicChecks")
+    ? raw.deterministicChecks
+    : [];
+  if (!Array.isArray(deterministicChecks))
+    errors.push("deterministicChecks: expected an array of check names");
+  else {
+    deterministicChecks.forEach((name, i) => {
+      if (!nonEmptyString(name))
+        errors.push(`deterministicChecks[${i}]: expected a non-empty check name`);
+    });
+    if (new Set(deterministicChecks).size !== deterministicChecks.length)
+      errors.push("deterministicChecks: duplicate check names");
+    // A required check is the gate a landing rests on, and an aggregate one only repeats the
+    // failure of another job: neither is ever classified without its re-run.
+    const gates = [raw.requiredChecks, raw.aggregateChecks].flatMap((list) =>
+      Array.isArray(list) ? list : []
+    );
+    deterministicChecks.forEach((name, i) => {
+      if (gates.includes(name))
+        errors.push(`deterministicChecks[${i}]: must not be a required or aggregate check`);
+    });
+  }
   if (typeof raw.preferGreenPrChecks !== "boolean")
     errors.push("preferGreenPrChecks: expected boolean");
   if (!nonEmptyString(raw.prGreenCheck)) errors.push("prGreenCheck: invalid");
@@ -377,6 +435,7 @@ export function validateConfig(raw) {
           batch,
           landing,
           flakyReruns,
+          deterministicChecks,
           prChecksRequired,
           lanes,
           voice,

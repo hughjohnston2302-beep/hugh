@@ -76,10 +76,17 @@ const ConfigSchema = z
         // optional: the batch size adapts (a window from startSize, between minSize and maxSize)
         adaptive: z.boolean().default(false),
         startSize: z.number().int().optional(),
+        // optional: the window never shrinks below it (from minSize to startSize)
+        windowFloor: z.number().int().optional(),
       })
       .refine((b) => b.minSize <= b.maxSize)
       .refine(
         (b) => b.startSize === undefined || (b.minSize <= b.startSize && b.startSize <= b.maxSize)
+      )
+      .refine(
+        (b) =>
+          b.windowFloor === undefined ||
+          (b.minSize <= b.windowFloor && b.windowFloor <= (b.startSize ?? b.maxSize))
       ),
     landing: LandingSchema,
     requiredChecks: z.array(z.string().trim().min(1)).min(1).refine(unique),
@@ -89,6 +96,8 @@ const ConfigSchema = z
     infraRetries: z.number().int().min(0).max(5),
     // optional: re-runs of a red candidate's failed jobs before it is classified (0 = off)
     flakyReruns: z.number().int().min(0).max(1).default(1),
+    // optional: checks whose failure a re-run cannot change (classified without the re-run)
+    deterministicChecks: z.array(z.string().trim().min(1)).refine(unique).default([]),
     preferGreenPrChecks: z.boolean(),
     prGreenCheck: z.string().trim().min(1),
     // optional: PR-level checks that must be green on a PR's head before it enters a batch
@@ -118,6 +127,13 @@ const ConfigSchema = z
     return lanes[0] !== lanes[1] && !lanes.some((l) => others.includes(l));
   })
   .refine((c) => !c.requiredChecks.some((name) => c.advisoryChecks.includes(name)))
+  // a required or aggregate check is never classified without its re-run
+  .refine(
+    (c) =>
+      !c.deterministicChecks.some((name) =>
+        [...c.requiredChecks, ...c.aggregateChecks].includes(name)
+      )
+  )
   .refine((c) => ![...c.requiredChecks, ...c.aggregateChecks].includes(c.landing.statusContext));
 
 test("the shipped config passes the Zod schema and the runtime validator", () => {
@@ -336,13 +352,15 @@ test("flakyReruns: 0 or 1, default 1, anything else refused with a clear message
 
 test("owner decisions D-Q1..D-Q3 and the live mode are pinned", () => {
   assert.equal(raw.landing.mode, "merge-ff");
-  // the batch window starts at 6 and may grow to 12 (owner, cut-over part 2)
+  // the batch window starts at 6, may grow to 12 (owner, cut-over part 2) and never shrinks
+  // below 4
   assert.deepEqual(raw.batch, {
     maxSize: 12,
     minSize: 1,
     maxWaitMinutes: 10,
     adaptive: true,
     startSize: 6,
+    windowFloor: 4,
   });
   assert.equal(raw.label, "omni-queue");
   assert.notEqual(raw.label, "queue", "must not collide with the retired Mergify label");
@@ -446,8 +464,10 @@ test("batch.adaptive and batch.startSize: defaults false and maxSize; startSize 
   assert.deepEqual(belowMin.errors, [
     "batch.startSize: expected an integer from batch.minSize (4) to batch.maxSize (12)",
   ]);
+  // windowFloor (shipped: 4) is at most startSize, so the lower edge is tested without it
+  const { windowFloor: _floor, ...noFloor } = raw.batch;
   for (const startSize of [1, 12]) {
-    const edge = validateConfig({ ...raw, batch: { ...raw.batch, startSize } });
+    const edge = validateConfig({ ...raw, batch: { ...noFloor, startSize } });
     assert.equal(edge.ok, true, JSON.stringify(edge.errors));
   }
 });
@@ -568,6 +588,18 @@ const MUTATIONS = {
   "string batch startSize": (c) => (c.batch.startSize = "6"),
   "string batch adaptive": (c) => (c.batch.adaptive = "true"),
   "numeric batch adaptive": (c) => (c.batch.adaptive = 1),
+  "batch windowFloor above startSize": (c) => (c.batch.windowFloor = c.batch.startSize + 1),
+  "batch windowFloor below minSize": (c) => {
+    c.batch.minSize = 3;
+    c.batch.windowFloor = 2;
+  },
+  "batch windowFloor zero": (c) => (c.batch.windowFloor = 0),
+  "fractional batch windowFloor": (c) => (c.batch.windowFloor = 1.5),
+  "string batch windowFloor": (c) => (c.batch.windowFloor = "4"),
+  "batch windowFloor above a default startSize": (c) => {
+    delete c.batch.startSize;
+    c.batch.windowFloor = c.batch.maxSize + 1;
+  },
   "batch unknown key": (c) => (c.batch.priority = 1),
   "fractional wait": (c) => (c.batch.maxWaitMinutes = 1.5),
   "unknown landing mode": (c) => (c.landing.mode = "rebase"),
@@ -606,6 +638,17 @@ const MUTATIONS = {
   "negative flakyReruns": (c) => (c.flakyReruns = -1),
   "fractional flakyReruns": (c) => (c.flakyReruns = 0.5),
   "string flakyReruns": (c) => (c.flakyReruns = "1"),
+  "deterministic checks not an array": (c) => (c.deterministicChecks = "Lint"),
+  "blank deterministic check": (c) => (c.deterministicChecks = ["Lint", " "]),
+  "numeric deterministic check": (c) => (c.deterministicChecks = [7]),
+  "duplicate deterministic checks": (c) => (c.deterministicChecks = ["Lint", "Lint"]),
+  "deterministic check that is a required check": (c) =>
+    c.deterministicChecks.push("Merge integrity (changelog + generated skills)"),
+  "deterministic check that is an aggregate check": (c) => (c.deterministicChecks = ["Gate / CI"]),
+  "deterministic check that is an aggregate, not required, check": (c) => {
+    c.aggregateChecks.push("Summary");
+    c.deterministicChecks.push("Summary");
+  },
   "string boolean": (c) => (c.preferGreenPrChecks = "true"),
   "empty pr green check": (c) => (c.prGreenCheck = ""),
   "pr checks required not an array": (c) => (c.prChecksRequired = "Gate / CI"),
@@ -660,6 +703,8 @@ const MUTATIONS = {
   "valid: no aggregate checks": (c) => (c.aggregateChecks = []),
   "valid: flakyReruns off": (c) => (c.flakyReruns = 0),
   "valid: flakyReruns left out (default 1)": (c) => delete c.flakyReruns,
+  "valid: no deterministic check": (c) => (c.deterministicChecks = []),
+  "valid: deterministicChecks left out (default [])": (c) => delete c.deterministicChecks,
   "valid: no PR gate required": (c) => (c.prChecksRequired = []),
   "valid: prChecksRequired left out (default [])": (c) => delete c.prChecksRequired,
   "valid: adaptive off": (c) => (c.batch.adaptive = false),
@@ -670,7 +715,13 @@ const MUTATIONS = {
   "valid: lanes left out (no lanes)": (c) => delete c.lanes,
   "valid: other lane label names": (c) => (c.lanes = { hotfixLabel: "hf", baseRepairLabel: "fix" }),
   "valid: startSize equal to maxSize": (c) => (c.batch.startSize = c.batch.maxSize),
-  "valid: startSize equal to minSize": (c) => (c.batch.startSize = c.batch.minSize),
+  "valid: startSize equal to minSize": (c) => {
+    c.batch.startSize = c.batch.minSize;
+    c.batch.windowFloor = c.batch.minSize; // the floor is at most startSize
+  },
+  "valid: windowFloor left out (default minSize)": (c) => delete c.batch.windowFloor,
+  "valid: windowFloor equal to startSize": (c) => (c.batch.windowFloor = c.batch.startSize),
+  "valid: windowFloor equal to minSize": (c) => (c.batch.windowFloor = c.batch.minSize),
   "valid: zero wait and zero retries": (c) => {
     c.batch.maxWaitMinutes = 0;
     c.infraRetries = 0;

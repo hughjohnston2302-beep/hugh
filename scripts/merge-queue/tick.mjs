@@ -73,8 +73,9 @@
 // amendFailedTick): a batch it loaded at the landing stage and did not land had its land status
 // withdrawn by the tick and goes back to "testing", and the withdrawals GitHub refused are stored.
 // With config.batch.adaptive the batch size is state.batchWindow (eligibility.currentBatchWindow):
-// halved when a root batch is red on its own PRs (onPrRed), one more when a root batch that
-// filled it lands or would land (growBatchWindow).
+// halved when a root batch is red on its own PRs (onPrRed), never below config.batch.windowFloor
+// (eligibility.batchWindowFloor), one more when a root batch that filled it lands or would land
+// (growBatchWindow).
 // LANES (config.lanes; eligibility.laneOf / selectLane): at a batch start an eligible PR whose
 // lane label an approver applied is composed ALONE ahead of the FIFO (inFlight.lane), a hotfix
 // first, then a base repair; a lane batch never waits and never moves the window, and a hotfix
@@ -700,6 +701,12 @@ class Tick {
     this.git = null;
     /** Newest GitHub timestamp among the results of the in-flight attempt read this tick. */
     this.inFlightObservedMs = null;
+    /**
+     * Check run id → the names of the failed steps of its job, for every real job the tick
+     * listed (pushCheckRuns): what tells a job that failed on its own command from one that
+     * failed while it was being prepared (classify.deterministicFailures).
+     */
+    this.failedSteps = new Map();
     this.freezeCache = null;
     this.repoWeb = String(deps.remoteUrl ?? "").startsWith("http")
       ? String(deps.remoteUrl).replace(/\.git$/, "")
@@ -1395,7 +1402,9 @@ class Tick {
       for (const job of await this.gh.listWorkflowRunJobs(run.id)) {
         // A listed entry is no proof: GitHub lists a check run created through the Checks API
         // among the jobs of the run whose suite holds it. Only a real job of THIS run counts.
-        if (isRealWorkflowJob(job, run.id)) jobs.add(job.checkRunId);
+        if (!isRealWorkflowJob(job, run.id)) continue;
+        jobs.add(job.checkRunId);
+        this.failedSteps.set(job.checkRunId, job.failedSteps ?? []);
       }
     }
     const inSuites = runs.filter((run) => suites.has(run.checkSuiteId));
@@ -2852,18 +2861,27 @@ class Tick {
       baseCheck: this.baseVerdict(f.baseSha),
       aggregateChecks: this.config.aggregateChecks,
     });
-    const rerun = this.rerunApplies(f, verdict)
+    const deterministic = classifyModule.deterministicFailures({
+      failures,
+      signatures,
+      checks: this.config.deterministicChecks,
+      failedSteps: this.failedSteps,
+      annotations,
+    });
+    const rerun = this.rerunApplies(f, verdict, deterministic)
       ? await this.rerunFailed(f, failures, verdict)
-      : { wait: false };
+      : { wait: false, skipped: this.rerunSkipped(f, verdict, deterministic) };
     if (rerun.wait) return; // nothing classified yet: the candidate's runs have not concluded
     // A batch red again after its failed jobs were re-run is the same red batch: counted once.
     if (!f.rerun) this.s.counters.redBatches += 1;
+    const noRerun = rerun.refused ? `re-run refused (${rerun.refused})` : rerun.skipped;
     this.event("checks-red", {
       batchId: f.batchId,
       prs: prNumbers(f.prs),
       sha: f.candidateSha,
-      detail: rerun.refused ? `${names}; re-run refused (${rerun.refused})` : names,
+      detail: noRerun ? `${names}; ${noRerun}` : names,
     });
+    if (rerun.skipped) this.note(`${f.batchId}: ${rerun.skipped}`);
     this.note(`${f.batchId} red (${names}): ${verdict.kind}`);
     if (rerun.flaky) {
       this.event("flaky-rerun", rerun.flaky); // the verdict waits for the re-run (waitForRerun)
@@ -2878,10 +2896,14 @@ class Tick {
    * retry or a segment of a hang bisection), only when the verdict would blame a PR or test the
    * base (`pr-red`, `needs-base-check`), once per candidate (no `rerun` record for its ref), and
    * only with config.flakyReruns. An `infra` verdict keeps the infra path (a job that hit its
-   * time limit included); `base-red` blames nobody.
+   * time limit included); `base-red` blames nobody. Never when one of its failures is
+   * `deterministic` (classify.deterministicFailures, config.deterministicChecks: a listed check
+   * that failed in a step of its own): that failure alone makes the candidate red and a re-run
+   * cannot change it, so the candidate is classified at once, without waiting for its other jobs.
    */
-  rerunApplies(f, verdict) {
+  rerunApplies(f, verdict, deterministic = []) {
     return (
+      deterministic.length === 0 &&
       this.config.flakyReruns > 0 &&
       f.kind === "batch" &&
       f.attempts === 0 &&
@@ -2889,6 +2911,16 @@ class Tick {
       f.rerun?.ref !== f.candidateRef &&
       (verdict.kind === "pr-red" || verdict.kind === "needs-base-check")
     );
+  }
+
+  /**
+   * Why red candidate `f` is classified without the re-run that was due (rerunApplies but for
+   * its `deterministic` failures): the text of the log line and of the `checks-red` detail.
+   * Undefined when no re-run was due anyway, or when no failure is deterministic.
+   */
+  rerunSkipped(f, verdict, deterministic) {
+    if (!deterministic.length || !this.rerunApplies(f, verdict)) return undefined;
+    return `re-run skipped: deterministic failure in ${jobList(deterministic)}`;
   }
 
   /**
@@ -3542,7 +3574,7 @@ class Tick {
     }
     // A root batch confirmed red by its own PRs (a base-red verdict, an infra failure and a
     // flaky job that passed its re-run never reach here; bisection segments returned above): the
-    // next root batches are smaller, down to batch.minSize. A suspected hang (a job that timed
+    // next root batches are smaller, down to batch.windowFloor. A suspected hang (a job that timed
     // out, not a failing test) and an unconfirmed verdict (a base check that timed out, for the
     // parked batch it settles and for any later batch on that base) leave the window as it is.
     // A lane batch (always one PR) never moves the window either.
@@ -4142,13 +4174,15 @@ class Tick {
 
   /**
    * Move the adaptive window (config.batch.adaptive only; without it nothing is stored) to
-   * `next(window)`, clamped to [minSize, maxSize], and store it in state.batchWindow.
+   * `next(window)`, clamped to [windowFloor, maxSize] (eligibility.batchWindowFloor), and store
+   * it in state.batchWindow.
    */
   moveBatchWindow(next, why) {
     if (!this.config.batch?.adaptive) return;
-    const { minSize, maxSize } = this.config.batch;
+    const { maxSize } = this.config.batch;
+    const floor = eligibilityModule.batchWindowFloor(this.config);
     const before = this.batchWindow();
-    const after = Math.min(maxSize, Math.max(minSize ?? 1, next(before)));
+    const after = Math.min(maxSize, Math.max(floor, next(before)));
     this.s.batchWindow = after;
     if (after !== before) this.note(`batch window ${before} → ${after} (${why})`);
   }
