@@ -24,6 +24,7 @@ The CI and Quality Gates workflows each emit a stable verdict: `Gate / CI` and
 as required or advisory. An applicable required job must succeed: missing,
 cancelled, skipped, pending and unknown results cannot establish PASS. A valid
 docs-only or catalog-only classification can make a code lane inapplicable;
+a PR without code then owes the `test-doc-pinned` job (condition `pr-without-code`) instead;
 a draft PR is not an accepted candidate. A `hotfix` label does not waive evidence.
 
 Both workflows cover PRs into main/release branches, pushes to `main`, manual dispatch
@@ -34,9 +35,12 @@ and merge groups use hosted runners for jobs that otherwise select self-hosted
 runners; sufficient hosted capacity must be verified before rollout.
 
 An ordinary PR runs the fast selection. The `full-code` and `full-code-e2e` lanes of the
-admission policy (E2E, integration, package artifact, Electron smoke, Bun SQLite, ecosystem
-and protocol clients) run only on a Mergify queue draft or on a full run:
-`gh workflow run ci.yml --ref <branch>`.
+admission policy (E2E, package artifact, Electron smoke, Bun SQLite, ecosystem and protocol
+clients) run only on a Mergify queue draft or on a full run:
+`gh workflow run ci.yml --ref <branch>`. The integration suite (`test-integration`, two
+shards) left those lanes on 2026-11-28 and runs on every ready code PR: while it ran only in
+the omni-queue batch, a PR that broke an integration test was green on its own and red in the
+batch.
 
 Each JSON receipt identifies the checked-out SHA, workflow run and attempt.
 The CLI rejects a checkout/event SHA mismatch. Workflow tests bind policy membership
@@ -218,12 +222,13 @@ files showed 23 of them clean in the build program; sixteen of those surfaced ab
 
 ### Job: `quality-gate`
 
-Runs after `test-coverage`. Blocks merge on failure.
+Runs after `lint` (it reads the lint job's ESLint report), in parallel with the unit shards and
+`test-coverage`: it does not wait for coverage. Blocks merge on failure.
 
 | Script                       | Validates                                                                                                                                                   | Blocking                  |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| `quality:collect`            | Emits `quality-metrics.json` (ESLint warning count, coverage from merged shard report)                                                                      | Yes (upstream of ratchet) |
-| `quality:ratchet`            | Each metric in `quality-baseline.json` has not regressed (ESLint warnings ≤ baseline; coverage ≥ baseline)                                                  | Yes                       |
+| `quality:collect`            | Emits `quality-metrics.json` (ESLint warning/error counts from the lint job's report, OpenAPI and i18n UI coverage; no coverage report in this job)         | Yes (upstream of ratchet) |
+| `quality:ratchet`            | Each metric in `quality-baseline.json` except `coverage.*` has not regressed (`--allow-missing --except coverage.`; ESLint warnings ≤ baseline)             | Yes                       |
 | `check:duplication`          | Code duplication (jscpd@4) does not exceed baseline in `quality-baseline.json`                                                                              | Yes                       |
 | `check:complexity`           | File-level cyclomatic complexity does not exceed the cap (core ESLint `complexity` + `max-lines-per-function`)                                              | Yes                       |
 | `check:cognitive-complexity` | Cognitive complexity ratchet (`eslint-plugin-sonarjs`) — separate ESLint pass; CI runs both merged as the single `check:complexity-ratchets` step           | Yes                       |
@@ -232,6 +237,35 @@ Runs after `test-coverage`. Blocks merge on failure.
 | `check:type-coverage`        | Percent-typed ratchet (`type-coverage`) does not regress; largely subsumes `typecheck:noimplicit:core`                                                      | Yes                       |
 | `check:codeql-ratchet`       | Open CodeQL alert count does not regress (reads via `gh api`; graceful-skip without token) — refresh cadence and manual trigger: see "CodeQL ratchet" below | Yes                       |
 | `check:type-scale-ratchet`   | Kit type scale: sizes under 12 px and `font-bold` in `src/` only go down (`typeScaleSubFloorSizes`, `typeScaleFontBold`); also in the pre-commit hook       | Yes                       |
+
+#### The coverage ratchet runs in `test-coverage`
+
+The `coverage.*` metrics of `quality-baseline.json` are not judged in `quality-gate`. The
+`test-coverage` job ("Coverage") judges them itself, right after the step that builds the merged
+report (`coverage/coverage-summary.json`):
+
+```bash
+node scripts/quality/collect-metrics.mjs --only coverage.
+node scripts/quality/check-quality-ratchet.mjs --only coverage. --summary coverage/coverage-ratchet.md
+node scripts/quality/check-quality-ratchet.mjs --only coverage. --require-tighten
+```
+
+- `--only <prefix>` keeps the metrics whose name starts with the prefix, `--except <prefix>`
+  keeps every other metric (`scripts/quality/lib/metric-filter.mjs`). With `--only coverage.`
+  the collector reads the coverage summary and nothing else: no ESLint walk and no lint
+  artifact, so `test-coverage` does not depend on `lint`.
+- The run in `test-coverage` is strict: it has no `--allow-missing`, so a `coverage.*` metric of
+  the baseline that the report does not carry fails the job. A filter that selects no baseline
+  metric (a typo in the prefix) exits 2 instead of passing with zero metrics.
+- Every metric of the baseline is judged by exactly one of the two jobs;
+  `tests/unit/build/quality-ratchet-coverage-split.test.mjs` reads the baseline and `ci.yml` and
+  fails when the two slices overlap or leave a metric out.
+
+Why the split: `quality-gate` used to wait for `test-coverage` only to read the coverage
+summary, which put the whole job at the end of the CI critical path, and its `--allow-missing`
+turned an absent coverage report into a skipped coverage ratchet. The deterministic ratchets
+now run whatever happens to the unit shards or to the coverage job. A coverage regression fails
+the `test-coverage` job (check "Coverage"), no longer "Quality Ratchet".
 
 ### Job: `quality-extended`
 
@@ -543,6 +577,44 @@ Runs after `build`. Blocks merge on failure.
 | `test:vitest`    | MCP server (110 tools), autoCombo, cache — vitest runner | Yes                                                                                                           |
 | `test:vitest:ui` | UI component tests — vitest runner                       | **Blocking** — pre-existing failures are explicitly excluded in `vitest.config.ts`; new failures fail the job |
 
+### Job: `test-doc-pinned`
+
+Runs on a pull request without code that changes documents or message catalogs
+(`code != 'true'` and `docs == 'true'` or `i18n == 'true'`). Blocks merge on failure
+(admission condition `pr-without-code`, which mirrors the job's `if`).
+
+Such a PR skips the unit, Vitest and integration jobs, but some tests read a document or a
+catalog as a file (`AGENTS.md`, `docs/ops/OMNI_QUEUE.md`, `docs/openapi.yaml`,
+`src/i18n/messages/en.json`). Until 2026-11-28 they ran only in the omni-queue batch, where a
+docs PR that broke one turned the whole batch red.
+
+| Script                                        | Does                                                                                                                                          |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/quality/select-doc-pinned-tests.mjs` | Lists the tracked test files that name a changed document or catalog, or a directory that contains it                                         |
+| `scripts/quality/run-doc-pinned-tests.mjs`    | Runs that list with the commands of `test:unit:ci:shard`, `test:integration:ci`, `test:vitest` and `test:vitest:ui`, read from `package.json` |
+
+The changed files are read from the pull request's merge commit, first parent against the
+merge (`git diff --name-only --no-renames HEAD^1 HEAD`): what the PR changes on top of the base
+tip, with both paths of a rename. The job names no event SHA and fetches nothing, and it fails
+if the checkout is not a two-parent merge.
+
+A test names a file by a path literal, by an import (relative, or through the `@/` and
+`@omniroute/open-sse/` aliases), or by a template with interpolation, whose static directory
+counts (`docs/i18n/${locale}/...` names `docs/i18n`). One level of helpers is followed: a
+non-test module under `tests/` or `scripts/` that names the changed file pins every test that
+imports it or names its path. The selection errs on the side of running a test. A file no
+suite of this job collects (an e2e spec, a test of a sub-package) is listed in the job summary
+and not run.
+
+An empty selection ends the job before any install. With code in the diff the job skips: the
+unit, Vitest and integration jobs run every test.
+
+What the selection still cannot see, and so still runs only in the batch:
+
+- a document reached through two or more helper modules (a helper of a helper);
+- a document read by a script the test spawns without naming the script's path as a literal,
+  or by a module under `src/` or `open-sse/` that the test imports.
+
 ### Nightly workflows (scheduled, advisory)
 
 These run on a cron schedule (and `workflow_dispatch`), never on PRs. All are advisory.
@@ -651,7 +723,9 @@ for now (their tools do not produce a per-file diff cheaply) — candidates for 
 
 The ratchet engine (`scripts/quality/check-quality-ratchet.mjs`) reads `quality-baseline.json`
 and compares it against the freshly collected `quality-metrics.json`. Any metric that regresses
-beyond its epsilon fails the build.
+beyond its epsilon fails the build. In `ci.yml` the engine runs twice, on disjoint slices of the
+baseline: `--only coverage.` in `test-coverage` and `--except coverage.` in `quality-gate` (see
+[The coverage ratchet runs in `test-coverage`](#the-coverage-ratchet-runs-in-test-coverage)).
 
 Current tracked metrics:
 

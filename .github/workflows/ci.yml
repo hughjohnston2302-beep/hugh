@@ -80,10 +80,13 @@ jobs:
       # empty on every other event.
       candidateBase: ${{ steps.candidate.outputs.BASE_SHA }}
     steps:
+      # Shallow on purpose. Every other job waits for this one (`needs: changes`), and the
+      # full clone (fetch-depth: 0: every branch and tag) took ~150 s for ~1 s of work. The
+      # steps below fetch exactly the commits they compare against.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           package-manager-cache: false
@@ -92,11 +95,39 @@ jobs:
         run: npm run check:gate-manifest
       # github.event.before is all zeros on a new omni-queue/** branch; the candidate names its
       # base in the Omni-Queue-Base trailer of its top merge commit (a base-check candidate is
-      # its own base). Fails closed when a batch candidate carries no valid base.
+      # its own base). Fails closed when a batch candidate carries no valid base. The base must
+      # be proven: on this shallow checkout the script walks the candidate's first-parent chain
+      # (one `git fetch --depth=1` per merge commit of the batch, never a PR branch) until it
+      # meets the base, then fetches the base commit itself. It fails closed otherwise.
       - name: Resolve the omni-queue candidate base
         id: candidate
         if: startsWith(github.ref, 'refs/heads/omni-queue/')
         run: node scripts/merge-queue/candidate-base.mjs >> "$GITHUB_OUTPUT"
+      # The check below reads the base tree with `git show`, and the shallow checkout holds only
+      # the tested commit. A candidate's base is already here (candidate-base.mjs fetched it);
+      # every other base is fetched alone (--depth=1). An empty or all-zero base (a manual
+      # dispatch, a brand-new branch) is not a commit: it is left to the check, which treats it
+      # as it always did. A real commit that cannot be fetched fails the job.
+      - name: Fetch the comparison base commit
+        env:
+          BASE_SHA: ${{ steps.candidate.outputs.BASE_SHA || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$BASE_SHA" =~ ^0+$ ]]; then
+            echo "No base commit to fetch."
+          elif git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            echo "Base commit $BASE_SHA is already in the checkout."
+          else
+            # Up to 3 attempts (waits of 2 s, then 5 s): every other job waits for this one, and a
+            # transient GitHub error must not fail it.
+            for attempt in 1 2 3; do
+              if git fetch --no-tags --depth=1 origin "$BASE_SHA"; then break; fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::git fetch of base commit $BASE_SHA failed after 3 attempts"
+                exit 1
+              fi
+              sleep "$((attempt * 3 - 1))"
+            done
+          fi
       - name: Validate recurring free catalog evidence
         env:
           BASE_SHA: ${{ steps.candidate.outputs.BASE_SHA || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -134,7 +165,21 @@ jobs:
             exit 0
           fi
 
-          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > changed-files.txt
+          # The shallow checkout holds the PR's merge commit only. The diff compares two trees,
+          # so the two commits are enough: no history between them is needed.
+          # Up to 3 attempts (waits of 2 s, then 5 s): every other job waits for this one, and a
+          # transient GitHub error must not fail it.
+          for attempt in 1 2 3; do
+            if git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"; then break; fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::git fetch of the pull request base and head commits failed after 3 attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 3 - 1))"
+          done
+          # --no-renames: with rename detection the diff lists only the destination, so
+          # `git mv src/lib/foo.ts docs/foo.ts` read as docs-only and skipped build and tests.
+          git diff --name-only --no-renames "$BASE_SHA" "$HEAD_SHA" > changed-files.txt
           node scripts/quality/classify-pr-changes.mjs changed-files.txt >> "$GITHUB_OUTPUT"
 
   lint:
@@ -313,15 +358,17 @@ jobs:
     runs-on: ubuntu-latest
     # needs lint so eslint-results artifact is available (same inventory as the
     # blocking lint step). Allow lint failure so other ratchets still run.
-    needs: [changes, test-coverage, lint]
-    # Run even when test-coverage was SKIPPED/FAILED (e.g. a single flaky Coverage
-    # Shard breaks the shard→coverage→ratchet chain). The DETERMINISTIC ratchets
-    # (eslint / complexity / cognitive-complexity / duplication / codeql) do NOT need
-    # the coverage artifact and MUST still run so cycle drift is measured on the
-    # release PR — otherwise a flake silently skips the whole gate (incident: v3.8.36
-    # release PR #4854, where the drift cascade only surfaced post-merge in #5029).
-    # The coverage.* metrics degrade gracefully: the download is continue-on-error and
-    # the ratchet runs with --allow-missing, so absent coverage is skipped, not failed.
+    # No test-coverage in `needs`: this job judges every baseline metric EXCEPT coverage.*
+    # (`--except coverage.`). The coverage.* slice is judged by the Coverage job itself, right
+    # after it builds the merged report (`--only coverage.`, strict). Waiting ~70 min for
+    # Coverage only to read its summary kept these 4 minutes at the end of the critical path.
+    # The DETERMINISTIC ratchets (eslint / complexity / cognitive-complexity / duplication /
+    # codeql) therefore run whatever happens to the unit shards or to Coverage (failed,
+    # skipped, flaky), so cycle drift is always measured on the release PR (incident: v3.8.36
+    # release PR #4854, where a skipped gate let the drift cascade surface post-merge in
+    # #5029). tests/unit/build/quality-ratchet-coverage-split.test.mjs proves that the two
+    # jobs partition config/quality/quality-baseline.json.
+    needs: [changes, lint]
     # Path filter: code-only — pure docs/i18n PRs have nothing for these ratchets to guard.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || ((github.event.pull_request.draft == false || needs.changes.outputs.queueCandidate == 'true') && needs.changes.outputs.code == 'true' && (needs.lint.result == 'success' || needs.lint.result == 'failure'))) }}
     # security-events: read lets the CodeQL ratchet read open code-scanning alerts
@@ -354,16 +401,6 @@ jobs:
           # stale per-file verdicts, which is exactly how 215 pre-existing errors stayed
           # invisible for a whole cycle. Exact key or a cold full lint (~13 min) — never a
           # partial cache from another configuration.
-      # Coverage mergeada (coverage-summary.json) p/ o ratchet de cobertura.
-      # continue-on-error: o artifact pode não existir se a job test-coverage foi
-      # SKIPPED (shard flaky). Nesse caso collect-metrics pula coverage.* (ausente sem
-      # erro) e o ratchet roda com --allow-missing — as métricas determinísticas
-      # (eslint/complexity/cognitive) seguem BLOQUEANTES.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        continue-on-error: true
-        with:
-          name: coverage-report
-          path: coverage/
       # Prefer lint job's ESLint JSON (one inventory, two consumers).
       - name: Download ESLint results
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -374,21 +411,20 @@ jobs:
         env:
           ESLINT_RESULTS_JSON: .artifacts/eslint-results.json
       # Catraca: falha se qualquer métrica regredir vs quality-baseline.json (commitado).
-      # Hoje: contagem de warnings do ESLint. Fase 4 estende com cobertura (lida do
-      # coverage mergeado). Tamanho de arquivo e duplicação têm gates dedicados.
-      # --allow-missing: pula métricas do baseline ausentes do collect (coverage.* quando
-      # o artifact não veio) em vez de falhar — mantém os gates determinísticos ativos.
+      # Tamanho de arquivo e duplicação têm gates dedicados.
+      # --except coverage.: the coverage.* metrics are judged by the Coverage job (see the
+      # comment on `needs`), never here.
+      # --allow-missing: a baseline metric this job does not collect and that has no
+      # `dedicatedGate` flag (rtlPhysicalClasses, measured by check:rtl-ratchet) is skipped
+      # instead of failing.
       - name: Ratchet check
-        run: node scripts/quality/check-quality-ratchet.mjs --allow-missing --summary .artifacts/quality-ratchet.md
+        run: node scripts/quality/check-quality-ratchet.mjs --allow-missing --except coverage. --summary .artifacts/quality-ratchet.md
       # Fase 6A.5: require-tighten — BLOQUEANTE (promovido de advisory no fim do ciclo
       # v3.8.27). Falha quando uma métrica MELHOROU sem o baseline ter sido apertado no
-      # mesmo PR (força capturar ganhos permanentes). As métricas coverage.* carregam
-      # tightenSlack para o gap anti-flake (CI mergeado > baseline) não disparar falso-
-      # positivo. Verificado limpo (exit 0) no tip de release/v3.8.27 com a cobertura
-      # mergeada == baseline (ver a nota _require_tighten_flip_blocking em
-      # config/quality/quality-baseline.json).
+      # mesmo PR (força capturar ganhos permanentes). The coverage.* half of this check runs
+      # in the Coverage job.
       - name: Require-tighten (blocking)
-        run: node scripts/quality/check-quality-ratchet.mjs --allow-missing --require-tighten
+        run: node scripts/quality/check-quality-ratchet.mjs --allow-missing --except coverage. --require-tighten
       # Catraca de duplicação (jscpd@4 sobre src+open-sse). Roda neste job (paralelo)
       # para não pesar no caminho crítico do lint.
       - name: Duplication ratchet
@@ -1451,6 +1487,31 @@ jobs:
             --check-coverage \
             --statements 60 --lines 60 --functions 60 --branches 60
           node scripts/ci/prepare-v8-coverage.mjs verify-report coverage
+      # Coverage ratchet: the coverage.* metrics of config/quality/quality-baseline.json, judged
+      # here, on the report this job has just built, instead of in the Quality Ratchet job
+      # (which waited for this whole job only to read coverage-summary.json, at the end of the
+      # critical path). The three steps run only when the report step passed.
+      # --only coverage.: collect reads coverage/coverage-summary.json and nothing else (no
+      # ESLint walk, no lint artifact: this job does not depend on Lint). The other metrics are
+      # judged by Quality Ratchet with `--except coverage.`.
+      # FAIL CLOSED: no --allow-missing here. A coverage metric of the baseline that the report
+      # does not carry fails the step.
+      - name: Collect coverage metrics
+        run: node scripts/quality/collect-metrics.mjs --only coverage.
+      - name: Coverage ratchet
+        run: node scripts/quality/check-quality-ratchet.mjs --only coverage. --summary coverage/coverage-ratchet.md
+      # Same rule as "Require-tighten (blocking)" of Quality Ratchet, for the coverage.* slice.
+      # The coverage.* metrics carry tightenSlack so the anti-flake gap (merged CI coverage >
+      # baseline) is not a false positive (note _require_tighten_flip_blocking in
+      # config/quality/quality-baseline.json).
+      - name: Coverage require-tighten (blocking)
+        run: node scripts/quality/check-quality-ratchet.mjs --only coverage. --require-tighten
+      - name: Append coverage ratchet summary
+        if: always()
+        run: |
+          if [ -f coverage/coverage-ratchet.md ]; then
+            cat coverage/coverage-ratchet.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Build coverage summary
         if: always()
         run: |
@@ -1746,10 +1807,10 @@ jobs:
     timeout-minutes: 15
     # needs: changes (not build) — no artifact consumed; see test-unit note.
     needs: changes
-    # Full-matrix lane (2026-10-27): ordinary PRs skip it; push, dispatch, merge_group and the
-    # Mergify queue candidate run it (admission condition full-code). Before a manual merge:
-    # gh workflow run ci.yml --ref <branch>.
-    if: ${{ github.event_name != 'pull_request' || (needs.changes.outputs.code == 'true' && needs.changes.outputs.queueCandidate == 'true') }}
+    # Every ready code PR since 2026-11-28 (admission condition code, the unit suite's guard).
+    # From 2026-10-27 it was a full-matrix lane that ordinary PRs skipped, so a PR that broke
+    # an integration test was green on its own and red in the omni-queue batch (#21405, #21356).
+    if: ${{ github.event_name != 'pull_request' || (needs.changes.outputs.code == 'true' && (github.event.pull_request.draft == false || needs.changes.outputs.queueCandidate == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -1777,6 +1838,87 @@ jobs:
         env:
           TEST_SHARD: ${{ matrix.shard }}/2
         run: npm run test:integration:ci
+
+  # A PR that changes only documents or message catalogs skips the unit, Vitest and integration
+  # jobs (code == 'false'), but some tests read such a file (AGENTS.md, docs/ops/OMNI_QUEUE.md,
+  # docs/openapi.yaml, src/i18n/messages/en.json, ...). They ran only in the omni-queue batch:
+  # #21358 trimmed AGENTS.md, was green on its own and turned batch b58 red. This job runs, on
+  # the PR, the tests that name a changed document or catalog, with the commands of the suites
+  # that run them in the batch. With code in the diff those suites run every test, so the job
+  # skips. The `if` must stay identical to the admission condition pr-without-code.
+  # No step may name an event SHA or fetch one: the job installs with the dependency cache and
+  # runs workspace scripts, and a head SHA that reaches a fetch reads as cache poisoning to
+  # CodeQL's workflow analysis (PR #21581). The merge commit already holds both sides.
+  test-doc-pinned:
+    name: Doc-pinned Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: changes
+    if: ${{ github.event_name == 'pull_request' && (github.event.pull_request.draft == false || needs.changes.outputs.queueCandidate == 'true') && needs.changes.outputs.code != 'true' && (needs.changes.outputs.docs == 'true' || needs.changes.outputs.i18n == 'true') }}
+    env:
+      JWT_SECRET: ci-test-secret-with-sufficient-length-for-validation
+      API_KEY_SECRET: ci-test-api-key-secret-long
+      DISABLE_SQLITE_AUTO_BACKUP: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Depth 2: on a pull_request the checkout is GitHub's merge commit. Its first parent
+          # is the base tip and its second the pull request head, so the file list needs no
+          # event SHA and no fetch.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          package-manager-cache: false
+          node-version: ${{ env.CI_NODE_VERSION }}
+      # HEAD^1..HEAD is what the pull request changes on top of the base tip, which is what the
+      # omni-queue batch will test. The classifier diffs base.sha..head.sha instead, and on a
+      # pull request behind its base that also lists, reversed, what the base changed since. So
+      # this list is a subset of the classifier's, and its "no code" verdict still holds here.
+      # --no-renames also lists the old path of a renamed document: a test that still reads it
+      # fails in the batch. A HEAD that is not a two-parent merge fails the step: an empty list
+      # would read as "nothing to run". The selector needs no dependencies, so an empty
+      # selection ends the job here, before any install.
+      - name: Select the tests pinned to the changed documents
+        id: select
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify --quiet "HEAD^2" > /dev/null; then
+            echo "::error::Doc-pinned Tests expects the pull request merge commit, and HEAD has no second parent: the changed files cannot be read."
+            exit 1
+          fi
+          git diff --name-only --no-renames "HEAD^1" HEAD > changed-files.txt
+          node scripts/quality/select-doc-pinned-tests.mjs changed-files.txt > doc-pinned-tests.txt
+          COUNT="$(grep -c . doc-pinned-tests.txt || true)"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" = "0" ]; then
+            echo "Doc-pinned tests: none. No test reads the changed documents or message catalogs." >> "$GITHUB_STEP_SUMMARY"
+            echo "No test reads the changed documents or message catalogs: nothing to run."
+            exit 0
+          fi
+          echo "Doc-pinned tests: $COUNT test file(s) read the changed documents or message catalogs." >> "$GITHUB_STEP_SUMMARY"
+          node scripts/quality/run-doc-pinned-tests.mjs doc-pinned-tests.txt plan
+      - uses: ./.github/actions/npm-ci-retry
+        id: install
+        if: ${{ steps.select.outputs.count != '0' }}
+        with:
+          cache: ${{ github.event_name == 'pull_request' }}
+      - if: ${{ steps.select.outputs.count != '0' }}
+        run: npm run check:node-runtime
+      # One step per suite: a red suite does not hide the next one, and only the integration
+      # suite gets the shared DATA_DIR / INITIAL_PASSWORD of the test-integration job.
+      - name: Unit tests pinned to the changed documents
+        if: ${{ steps.select.outputs.count != '0' }}
+        run: node scripts/quality/run-doc-pinned-tests.mjs doc-pinned-tests.txt unit
+      - name: Vitest tests pinned to the changed documents
+        if: ${{ !cancelled() && steps.select.outputs.count != '0' && steps.install.outcome == 'success' }}
+        run: node scripts/quality/run-doc-pinned-tests.mjs doc-pinned-tests.txt vitest
+      - name: Integration tests pinned to the changed documents
+        if: ${{ !cancelled() && steps.select.outputs.count != '0' && steps.install.outcome == 'success' }}
+        env:
+          INITIAL_PASSWORD: ci-test-password-for-integration
+          DATA_DIR: /tmp/omniroute-ci-doc-pinned
+        run: node scripts/quality/run-doc-pinned-tests.mjs doc-pinned-tests.txt integration
 
   test-security:
     name: Security Tests
@@ -1901,6 +2043,7 @@ jobs:
       - test-coverage
       - test-e2e
       - test-integration
+      - test-doc-pinned
       - test-security
       - test-ecosystem
       - test-protocols-e2e
