@@ -1,7 +1,7 @@
 import { extractXmlInvokeBlocks } from "../helpers/xmlToolCalls.ts";
 import { register } from "../registry.ts";
-import { mergeCacheCreationFields } from "../../utils/cacheWriteUsage.ts";
-import { usableTokenCounter } from "../../utils/usageEvidence.ts";
+import { mergeCacheCreationFields, readCacheWriteUsage } from "../../utils/cacheWriteUsage.ts";
+import { readCacheReadCounter } from "../../utils/usageEvidence.ts";
 import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
 import {
@@ -318,13 +318,12 @@ function readUsageCounters(usage) {
   return {
     promptTokens: firstNumber(usage.prompt_tokens, usage.input_tokens),
     outputTokens: firstNumber(usage.completion_tokens, usage.output_tokens),
-    reportedCacheReadTokens: [
+    reportedCacheReadTokens: readCacheReadCounter(
+      usage,
       promptDetails?.cached_tokens,
       inputDetails?.cached_tokens,
       usage.cache_read_input_tokens,
-    ].find(usableTokenCounter),
-    cacheCreateTokens: firstNumber(
-      promptDetails?.cache_creation_tokens ?? inputDetails?.cache_creation_tokens
+      usage.cached_tokens
     ),
     writeInPrompt: (promptDetails ?? inputDetails)?.cache_creation_in_prompt !== false,
     reasoningTokens: firstNumber(
@@ -339,35 +338,38 @@ function readUsageCounters(usage) {
 // usage-only chunks that carry `choices: []` (#11817).
 function trackUsageFromChunk(chunk, state) {
   if (!chunk.usage || typeof chunk.usage !== "object") return;
-  const {
-    promptTokens,
-    outputTokens,
-    reportedCacheReadTokens,
-    cacheCreateTokens,
-    writeInPrompt,
-    reasoningTokens,
-  } = readUsageCounters(chunk.usage);
+  const { promptTokens, outputTokens, reportedCacheReadTokens, writeInPrompt, reasoningTokens } =
+    readUsageCounters(chunk.usage);
 
-  // #2215 reports cache creation outside prompt_tokens.
-  const inputTokens = Math.max(
-    0,
-    promptTokens - (reportedCacheReadTokens ?? 0) - (writeInPrompt ? cacheCreateTokens : 0)
-  );
+  const cacheReadTokens = Math.max(0, Math.min(promptTokens, reportedCacheReadTokens ?? 0));
+  const remainingPrompt = Math.max(0, promptTokens - cacheReadTokens);
+  const creationFields = mergeCacheCreationFields(state.usage, chunk.usage);
+  const reportedCacheCreation =
+    readCacheWriteUsage(chunk.usage).total ?? readCacheWriteUsage(creationFields).total ?? 0;
+  // #2215 reports cache creation outside prompt_tokens. Only clip writes counted inside it.
+  const cacheCreationTokens = writeInPrompt
+    ? Math.min(remainingPrompt, reportedCacheCreation)
+    : reportedCacheCreation;
+  if (cacheCreationTokens < reportedCacheCreation) {
+    // The provider's tier split does not describe the clipped total.
+    delete creationFields.cache_creation;
+    delete creationFields.cache_creation_input_tokens;
+  }
 
   state.usage = {
-    ...mergeCacheCreationFields(state.usage, chunk.usage),
-    input_tokens: inputTokens,
+    ...creationFields,
+    input_tokens: remainingPrompt - (writeInPrompt ? cacheCreationTokens : 0),
     output_tokens: outputTokens,
   };
 
   // A reported zero is evidence of no cached input, not an unknown count.
-  if (reportedCacheReadTokens !== undefined) {
-    state.usage.cache_read_input_tokens = reportedCacheReadTokens;
+  if (reportedCacheReadTokens === 0 || cacheReadTokens > 0) {
+    state.usage.cache_read_input_tokens = cacheReadTokens;
   }
 
   // Add cache_creation_input_tokens if present
-  if (cacheCreateTokens > 0) {
-    state.usage.cache_creation_input_tokens = cacheCreateTokens;
+  if (cacheCreationTokens > 0) {
+    state.usage.cache_creation_input_tokens = cacheCreationTokens;
   }
 
   // Reasoning is already included in output_tokens — never add it on top. Keep the
