@@ -94,7 +94,8 @@ describe("feature-flags-settings count update", () => {
     // AGENT_SESSION_MESSAGES_ENABLED (#14864, opt-in session turn capture, default off) to 138.
     // AIHORDE_CATALOG_BACKGROUND_REFRESH_ENABLED (default off) to 139.
     // MODEL_AVAILABILITY_EVIDENCE_ENABLED (confirmed model absence per connection, default off) to 140.
-    assert.equal(FEATURE_FLAG_DEFINITIONS.length, 140);
+    // Five opt-in usage accounting flags from #21244 to 145.
+    assert.equal(FEATURE_FLAG_DEFINITIONS.length, 145);
     // COMPRESSION_CACHE_AUTOMATIC_PREFIX_ESTIMATE (#17114, default off) to 114.
     // CURSOR_GROK_47_DROP_MAX_EFFORT (#17386, default off) to 112.
     // UNPRICED_USAGE_BUDGET_POLICY (#14604, default fail_closed) to 113.
