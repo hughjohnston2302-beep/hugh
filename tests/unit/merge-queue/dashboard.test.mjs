@@ -416,8 +416,14 @@ test("the batch line shows batch window W (max M): the stored window, clamped; b
     "Landing `merge-ff` · batch window 6 (max 12) · label `omni-queue`"
   );
   assert.equal(
+    line(config, state({ batchWindow: 5 })),
+    "Landing `merge-ff` · batch window 5 (max 12) · label `omni-queue`"
+  );
+  assert.equal(config.batch.windowFloor, 4, "the shipped config has a floor");
+  assert.equal(
     line(config, state({ batchWindow: 3 })),
-    "Landing `merge-ff` · batch window 3 (max 12) · label `omni-queue`"
+    "Landing `merge-ff` · batch window 4 (max 12) · label `omni-queue`",
+    "a window stored below batch.windowFloor shows as the floor"
   );
   assert.equal(
     line(config, state({ batchWindow: 40 })),
